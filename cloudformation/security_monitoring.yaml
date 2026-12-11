@@ -1,0 +1,161 @@
+AWSTemplateFormatVersion: "2010-09-09"
+
+Description: >
+  Cloud Security Incident Response Monitoring Stack.
+  Creates a protected test S3 bucket, SNS alerts,
+  Lambda notification handler, and EventBridge monitoring.
+
+Resources:
+
+  # Private test bucket
+  SecurityTestBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  # SNS notification topic
+  SecurityAlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: CloudSecurityIncidentAlerts
+
+  # Lambda execution role
+  AlertLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - lambda.amazonaws.com
+            Action:
+              - sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: PublishSecurityAlerts
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: !Ref SecurityAlertTopic
+
+  # Alert notification Lambda
+  AlertLambdaFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: CloudSecurityAlertHandler
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !GetAtt AlertLambdaRole.Arn
+      Timeout: 30
+      Environment:
+        Variables:
+          SNS_TOPIC_ARN: !Ref SecurityAlertTopic
+      Code:
+        ZipFile: |
+          import json
+          import logging
+          import os
+          import boto3
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+          sns = boto3.client("sns")
+
+          def lambda_handler(event, context):
+              try:
+                  topic_arn = os.environ["SNS_TOPIC_ARN"]
+                  detail = event.get("detail", {})
+
+                  alert = {
+                      "event_source": detail.get("eventSource", "Unknown"),
+                      "event_name": detail.get("eventName", "Unknown"),
+                      "event_time": event.get("time", "Unknown"),
+                      "region": event.get("region", "Unknown"),
+                      "account": event.get("account", "Unknown")
+                  }
+
+                  response = sns.publish(
+                      TopicArn=topic_arn,
+                      Subject="Cloud Security Incident Alert",
+                      Message=json.dumps(alert, indent=4)
+                  )
+
+                  logger.info("Alert sent: %s", response["MessageId"])
+
+                  return {
+                      "statusCode": 200,
+                      "body": "Security alert sent successfully."
+                  }
+
+              except Exception:
+                  logger.exception("Alert delivery failed")
+                  raise
+
+  # Detect suspicious S3 and EC2 API activity
+  SecurityEventRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: CloudSecuritySuspiciousActivity
+      Description: Detect selected S3 and EC2 security changes
+      State: ENABLED
+      EventPattern:
+        source:
+          - aws.s3
+          - aws.ec2
+        detail-type:
+          - AWS API Call via CloudTrail
+        detail:
+          eventSource:
+            - s3.amazonaws.com
+            - ec2.amazonaws.com
+          eventName:
+            - PutBucketAcl
+            - PutBucketPolicy
+            - PutBucketPublicAccessBlock
+            - AuthorizeSecurityGroupIngress
+      Targets:
+        - Arn: !GetAtt AlertLambdaFunction.Arn
+          Id: SecurityAlertTarget
+
+  # Allow EventBridge to invoke the alert Lambda
+  AllowEventBridgeInvoke:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref AlertLambdaFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt SecurityEventRule.Arn
+
+Outputs:
+
+  TestBucketName:
+    Description: Name of the protected test S3 bucket
+    Value: !Ref SecurityTestBucket
+
+  AlertTopicArn:
+    Description: SNS topic ARN for security notifications
+    Value: !Ref SecurityAlertTopic
+
+  AlertLambdaName:
+    Description: Name of the alert notification Lambda
+    Value: !Ref AlertLambdaFunction
+
+  EventRuleName:
+    Description: EventBridge monitoring rule name
+    Value: !Ref SecurityEventRule
+    
